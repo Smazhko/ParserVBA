@@ -1,0 +1,517 @@
+Option Explicit
+
+' ============================================================
+' ПОИСК ПОЛЯ И ИЗВЛЕЧЕНИЕ ЗНАЧЕНИЯ
+' ============================================================
+
+Public Function FindField( _
+    ByVal ws As Worksheet, _
+    ByVal fieldInfo As CFieldInfo) As Boolean
+
+    Dim i As Long
+    Dim cell As Range
+    Dim searchRange As Range
+    Dim addressRange As Range
+
+    Dim valueFound As Boolean
+    Dim checkedCells As Long
+
+    Dim errorNumber As Long
+    Dim errorDescription As String
+
+    fieldInfo.ClearResult
+    FindField = False
+
+    If Len(Trim$(fieldInfo.Field)) = 0 Then Exit Function
+
+    If Len(Trim$(fieldInfo.searchRange)) = 0 Then
+        fieldInfo.searchRange = "A:N"
+    End If
+
+    On Error GoTo SearchError
+
+    Set addressRange = ws.Range(fieldInfo.searchRange)
+
+    Set searchRange = Intersect(ws.UsedRange, addressRange)
+
+    If searchRange Is Nothing Then Exit Function
+
+
+    ' ========================================================
+    ' 1. СНАЧАЛА ПРОБУЕМ РАНЕЕ СОХРАНЁННЫЕ АДРЕСА
+    ' ========================================================
+
+    For i = 1 To 10
+
+        If Len(fieldInfo.Address(i)) > 0 Then
+
+            Set cell = Nothing
+
+            On Error Resume Next
+            Set cell = ws.Range(fieldInfo.Address(i))
+            On Error GoTo SearchError
+
+            If Not cell Is Nothing Then
+
+                If Not Intersect(cell, addressRange) Is Nothing Then
+
+                    If IsFieldLabel(cell, fieldInfo.Field) Then
+
+                        valueFound = GetFieldValue(cell, fieldInfo)
+
+                        If valueFound Then
+
+                            RememberAddress fieldInfo, cell.Address(False, False)
+
+                            FindField = True
+                            Exit Function
+
+                        End If
+
+                    End If
+
+                End If
+
+            End If
+
+        End If
+
+    Next i
+
+
+    ' ========================================================
+    ' 2. ЕСЛИ КЭШ НЕ ПОМОГ, ИЩЕМ ПОДПИСЬ ВО ВСЕЙ ОБЛАСТИ
+    ' ========================================================
+
+    checkedCells = 0
+
+    For Each cell In searchRange.Cells
+
+        If IsFieldLabel(cell, fieldInfo.Field) Then
+
+            valueFound = GetFieldValue(cell, fieldInfo)
+
+            If valueFound Then
+
+                RememberAddress fieldInfo, _
+                                cell.Address(False, False)
+
+                FindField = True
+                Exit Function
+
+            End If
+
+        End If
+
+        checkedCells = checkedCells + 1
+
+        ' Периодически передаём управление Excel,
+        ' чтобы пользователь мог прервать выполнение.
+        If checkedCells Mod 500 = 0 Then
+            DoEvents
+        End If
+
+    Next cell
+
+    fieldInfo.SearchStatus = "NotFound"
+
+    Exit Function
+
+
+SearchError:
+
+    errorNumber = Err.Number
+    errorDescription = Err.Description
+
+    ' Прерывание пользователем не должно превращаться
+    ' в обычную ошибку поиска.
+    If errorNumber = 18 Then
+        Err.Raise errorNumber, "FindField", errorDescription
+    End If
+
+    fieldInfo.SearchStatus = "Error: " & errorDescription
+    FindField = False
+
+End Function
+
+
+' ============================================================
+' ПРОВЕРКА, ЯВЛЯЕТСЯ ЛИ ЯЧЕЙКА ПОДПИСЬЮ ПОЛЯ
+' ============================================================
+
+Public Function IsFieldLabel( _
+    ByVal cell As Range, _
+    ByVal fieldName As String) As Boolean
+
+    Dim cellText As String
+
+    IsFieldLabel = False
+
+    If IsError(cell.value) Then Exit Function
+    If IsEmpty(cell.value) Then Exit Function
+
+    cellText = Trim$(CStr(cell.value))
+
+    If Len(cellText) = 0 Then Exit Function
+
+    ' Частичное совпадение позволяет искать, например,
+    ' "ФИО" в ячейке "ФИО пациента:".
+    IsFieldLabel = _
+        (InStr(1, cellText, fieldName, vbTextCompare) > 0)
+
+End Function
+
+
+' ============================================================
+' ПОЛУЧЕНИЕ ЗНАЧЕНИЯ В ЗАВИСИМОСТИ ОТ SEARCHMETHOD
+' ============================================================
+
+Public Function GetFieldValue( _
+    ByVal labelCell As Range, _
+    ByVal fieldInfo As CFieldInfo) As Boolean
+    
+    'Переменные errorNumber и errorDescription лучше объявить в начале функции рядом
+    ' с остальными Dim, а не непосредственно после метки
+    Dim errorNumber As Long
+    Dim errorDescription As String
+
+    Dim valueCell As Range
+
+    Dim rowNumber As Long
+
+    Dim marker As String
+    Dim textValue As String
+    Dim result As String
+
+    Dim i As Long
+    
+    'переменные для поиска по блоку с заголовком
+    Dim titleCell As Range
+    Dim searchRow As Long
+    Dim lastRow As Long
+    Dim candidateCell As Range
+    Dim foundUnderTitle As Boolean
+    Dim j As Long
+    
+    foundUnderTitle = False
+    result = vbNullString
+    'переменные для поиска по блоку с заголовком
+
+    GetFieldValue = False
+
+    fieldInfo.foundAddress = labelCell.Address(False, False)
+    fieldInfo.FoundValue = Empty
+
+    On Error GoTo ValueError
+
+    Select Case LCase$(Trim$(fieldInfo.SearchMethod))
+
+
+        ' ====================================================
+        ' FVMRIGHT
+        ' Первая непустая ячейка справа:
+        ' от 1 до 3 столбцов.
+        ' ====================================================
+
+        Case "fvmright"
+
+            For i = 1 To 3
+
+                Set valueCell = labelCell.offset(0, i)
+
+                If HasCellValue(valueCell) Then
+
+                    fieldInfo.FoundValue = valueCell.value
+                    GetFieldValue = True
+
+                    Exit Function
+
+                End If
+
+            Next i
+
+
+        ' ====================================================
+        ' FVMBELOWONE
+        ' Значение непосредственно под подписью.
+        ' ====================================================
+
+        Case "fvmbelowone"
+
+            Set valueCell = labelCell.offset(1, 0)
+
+            If HasCellValue(valueCell) Then
+
+                fieldInfo.FoundValue = valueCell.value
+                GetFieldValue = True
+
+            End If
+
+
+        ' ====================================================
+        ' FVMABOVE
+        ' Значение непосредственно над подписью.
+        ' ====================================================
+
+        Case "fvmabove"
+
+            Set valueCell = labelCell.offset(-1, 0)
+
+            If HasCellValue(valueCell) Then
+
+                fieldInfo.FoundValue = valueCell.value
+                GetFieldValue = True
+
+            End If
+
+
+        ' ====================================================
+        ' FVMBELOWSEVENVISIBLE
+        '
+        ' Проверяем семь физических строк под подписью.
+        ' Скрытые строки пропускаем.
+        '
+        ' Столбец подписи содержит маркер,
+        ' следующий столбец — текст.
+        ' ====================================================
+
+        Case "fvmbelowsevenvisible"
+
+            result = vbNullString
+
+            For i = 1 To 7
+
+                rowNumber = labelCell.Row + i
+
+                If labelCell.Worksheet.Rows(rowNumber).RowHeight > 0 Then
+
+                    marker = Trim$(CStr( _
+                        labelCell.Worksheet.Cells( _
+                            rowNumber, labelCell.Column).value))
+
+                    textValue = Trim$(CStr( _
+                        labelCell.Worksheet.Cells( _
+                            rowNumber, labelCell.Column + 1).value))
+
+                    If Len(marker) > 0 Or Len(textValue) > 0 Then
+
+                        If Len(result) > 0 Then
+                            result = result & vbLf
+                        End If
+
+                        If Len(marker) > 0 And Len(textValue) > 0 Then
+
+                            result = result & marker & " " & textValue
+
+                        ElseIf Len(marker) > 0 Then
+
+                            result = result & marker
+
+                        Else
+
+                            result = result & textValue
+
+                        End If
+
+                    End If
+
+                End If
+
+            Next i
+
+            If Len(result) > 0 Then
+
+                fieldInfo.FoundValue = result
+                GetFieldValue = True
+
+            End If
+            
+        ' ====================================================
+        ' FVMRIGHTUNDERTITLE
+        ' Поиск значения справа от подписи, но с ограничением
+        ' области: сначала находим заголовок (fieldInfo.Title),
+        ' затем просматриваем fieldInfo.LinesCount строк
+        ' под ним. В каждой строке — до 3 ячеек справа.
+        ' ====================================================
+
+        Case "fvmrightundertitle"
+            
+            ' --- 1. Если Title задан — ищем ячейку с заголовком ---
+            If Len(Trim$(CStr(fieldInfo.Title))) > 0 Then
+
+                Set titleCell = FindTitleCell( _
+                    labelCell.Worksheet, _
+                    labelCell.Column, _
+                    labelCell.Row, _
+                    Trim$(CStr(fieldInfo.Title)))
+
+                If titleCell Is Nothing Then
+
+                    fieldInfo.SearchStatus = _
+                        "TitleNotFound: " & fieldInfo.Title
+
+                    Exit Function
+
+                End If
+
+                ' --- 2. Определяем диапазон под заголовком ---
+                searchRow = titleCell.Row
+                lastRow = titleCell.Row + fieldInfo.LinesCount
+
+                If lastRow > labelCell.Worksheet.Rows.Count Then
+                    lastRow = labelCell.Worksheet.Rows.Count
+                End If
+
+                ' --- 3. Просматриваем строки под заголовком ---
+                For i = searchRow To lastRow
+
+                    ' пропускаем скрытые строки
+                    If labelCell.Worksheet.Rows(i).RowHeight > 0 Then
+
+                        For j = 1 To 3
+
+                            Set candidateCell = _
+                                labelCell.Worksheet.Cells(i, titleCell.Column + j)
+
+                            If HasCellValue(candidateCell) Then
+
+                                fieldInfo.foundAddress = _
+                                    candidateCell.Address(False, False)
+                                fieldInfo.FoundValue = candidateCell.value
+                                foundUnderTitle = True
+
+                                Exit For
+
+                            End If
+
+                        Next j
+
+                    End If
+
+                    If foundUnderTitle Then Exit For
+
+                Next i
+
+                If foundUnderTitle Then
+                    GetFieldValue = True
+                End If
+
+            Else
+
+                ' Если Title пустой — ведём себя как обычный fvmright
+                For i = 1 To 3
+
+                    Set valueCell = labelCell.offset(0, i)
+
+                    If HasCellValue(valueCell) Then
+
+                        fieldInfo.FoundValue = valueCell.value
+                        GetFieldValue = True
+
+                        Exit For
+
+                    End If
+
+                Next i
+
+            End If
+
+
+        ' ====================================================
+        ' НЕИЗВЕСТНЫЙ МЕТОД
+        ' ====================================================
+
+        Case Else
+
+            fieldInfo.SearchStatus = _
+                "Unknown SearchMethod: " & fieldInfo.SearchMethod
+
+    End Select
+
+
+    ' ========================================================
+    ' ФИКСИРУЕМ РЕЗУЛЬТАТ ПОИСКА
+    ' ========================================================
+
+    If GetFieldValue Then
+
+        fieldInfo.SearchStatus = "Found"
+
+    ElseIf Len(fieldInfo.SearchStatus) = 0 Then
+
+        fieldInfo.SearchStatus = "ValueNotFound"
+
+    End If
+
+    Exit Function
+
+'Чтобы надёжно сохранить номер и описание ошибки перед её повторной передачей выше
+ValueError:
+
+    errorNumber = Err.Number
+    errorDescription = Err.Description
+
+    If errorNumber = 18 Then
+        Err.Raise errorNumber, "GetFieldValue", errorDescription
+    End If
+
+    fieldInfo.SearchStatus = "Error: " & errorDescription
+    GetFieldValue = False
+
+End Function
+
+
+' ============================================================
+' ПРОВЕРКА НАЛИЧИЯ ЗНАЧЕНИЯ В ЯЧЕЙКЕ
+' ============================================================
+
+Private Function HasCellValue(ByVal cell As Range) As Boolean
+
+    HasCellValue = False
+
+    If IsError(cell.value) Then Exit Function
+    If IsEmpty(cell.value) Then Exit Function
+
+    HasCellValue = (Len(Trim$(CStr(cell.value))) > 0)
+
+End Function
+
+
+' ============================================================
+' СОХРАНЕНИЕ АДРЕСА НАЙДЕННОЙ ПОДПИСИ В КЭШ
+' ============================================================
+
+Public Sub RememberAddress( _
+    ByVal fieldInfo As CFieldInfo, _
+    ByVal foundAddress As String)
+
+    Dim i As Long
+    Dim firstEmpty As Long
+
+    firstEmpty = 0
+
+    ' Не добавляем адрес, если он уже сохранён.
+    For i = 1 To 10
+
+        If StrComp(fieldInfo.Address(i), _
+                   foundAddress, vbTextCompare) = 0 Then
+
+            Exit Sub
+
+        End If
+
+        If Len(fieldInfo.Address(i)) = 0 And firstEmpty = 0 Then
+            firstEmpty = i
+        End If
+
+    Next i
+
+    ' Если есть свободный слот, сохраняем адрес.
+    ' Если все десять заняты, старые адреса не затираем.
+    If firstEmpty > 0 Then
+        fieldInfo.Address(firstEmpty) = foundAddress
+    End If
+
+End Sub
+
+
