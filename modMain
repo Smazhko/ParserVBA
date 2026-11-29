@@ -1,0 +1,900 @@
+Option Explicit
+
+' ============================================================
+' НАЗВАНИЯ ЛИСТОВ
+' ============================================================
+
+Public Const SHEET_MAP As String = "MAP"
+
+
+' ============================================================
+' ЗАГОЛОВКИ MAP
+' ============================================================
+
+Public Const MAP_COL_EXAM_TYPE As String = "ExamType"
+Public Const MAP_COL_FIELD As String = "Field"
+Public Const MAP_COL_DB_FIELD As String = "DBField"
+Public Const MAP_COL_SEARCH_RANGE As String = "SearchRange"
+Public Const MAP_COL_SEARCH_METHOD As String = "SearchMethod"
+Public Const MAP_COL_PARTITION As String = "Partition"
+Public Const MAP_COL_PARTITION_LINES_COUNT As String = "PartitionLinesCount"
+
+Public Const MAP_COL_ADDRESS1 As String = "Address1"
+Public Const MAP_COL_ADDRESS2 As String = "Address2"
+Public Const MAP_COL_ADDRESS3 As String = "Address3"
+Public Const MAP_COL_ADDRESS4 As String = "Address4"
+Public Const MAP_COL_ADDRESS5 As String = "Address5"
+Public Const MAP_COL_ADDRESS6 As String = "Address6"
+Public Const MAP_COL_ADDRESS7 As String = "Address7"
+Public Const MAP_COL_ADDRESS8 As String = "Address8"
+Public Const MAP_COL_ADDRESS9 As String = "Address9"
+Public Const MAP_COL_ADDRESS10 As String = "Address10"
+
+
+' ============================================================
+' ЗАГОЛОВКИ DB
+' ============================================================
+
+Public Const DB_COL_FILE_NAME As String = "FileName"
+Public Const DB_COL_FOLDER_NAME As String = "FolderName"
+Public Const DB_COL_DATE_OF_FILE As String = "DateOfFile"
+Public Const DB_COL_EXAM_DATE As String = "ExamDate"
+Public Const DB_COL_EXAM_TYPE As String = "ExamType"
+Public Const DB_COL_PATIENT_NAME As String = "PatientName"
+Public Const DB_COL_DATE_OF_BIRTH As String = "DateOfBirth"
+Public Const DB_COL_GENDER As String = "Gender"
+Public Const DB_COL_DIAGNOSIS As String = "Diagnosis"
+Public Const DB_COL_CONCLUSION As String = "Conclusion"
+
+
+' ============================================================
+' ОСНОВНАЯ ПРОЦЕДУРА
+' ============================================================
+
+Public Sub ProcessSelectedFiles()
+
+    Dim folderDialog As fileDialog
+    Dim fso As Object
+    Dim folderObject As Object
+    Dim filePaths As Collection
+    Dim selectedFolder As String
+
+    Dim dbSheet As Worksheet
+
+    ' Словари содержат номера столбцов по их названиям.
+    Dim dbColumns As Object
+    Dim mapColumns As Object
+
+    Dim nextRow As Long
+    Dim fileIndex As Long
+    Dim totalFiles As Long
+
+    Dim oldScreenUpdating As Boolean
+    Dim oldEnableEvents As Boolean
+    Dim oldDisplayAlerts As Boolean
+    Dim oldEnableCancelKey As XlEnableCancelKey
+
+    On Error GoTo FatalError
+
+    ' Запоминаем настройки Excel, чтобы восстановить их после работы.
+    oldScreenUpdating = Application.ScreenUpdating
+    oldEnableEvents = Application.EnableEvents
+    oldDisplayAlerts = Application.DisplayAlerts
+    oldEnableCancelKey = Application.EnableCancelKey
+    
+    ' собираем все файлы из выбранной папки
+    Set folderDialog = Application.fileDialog(msoFileDialogFolderPicker)
+    
+    With folderDialog
+        .Title = "Выбери корневую папку с файлами для извлечения данных"
+        .AllowMultiSelect = False
+    
+        If .Show <> -1 Then Exit Sub
+    
+        selectedFolder = .SelectedItems(1)
+    End With
+    
+    ' собираем файлы
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    Set folderObject = fso.GetFolder(selectedFolder)
+    
+    Set filePaths = New Collection
+    CollectExcelFiles folderObject, fso, filePaths
+    
+    If filePaths.Count = 0 Then
+        MsgBox "В выбранной папке и её подпапках Excel-файлы не найдены.", _
+               vbInformation
+        Exit Sub
+    End If
+    
+    ' Только теперь изменяем настройки Excel.
+    ' Настраиваем Excel для пакетной обработки.
+    Application.ScreenUpdating = False
+    Application.EnableEvents = False
+    Application.DisplayAlerts = False
+    ' Ctrl+Break будет передавать управление обработчику ошибок.
+    Application.EnableCancelKey = xlErrorHandler
+    
+    totalFiles = filePaths.Count
+    ' конец сбора фалов из папок
+
+    If totalFiles = 0 Then Exit Sub
+
+    ' Номера столбцов MAP определяем один раз за запуск.
+    Set mapColumns = LoadMapColumns()
+
+    ' Создаём отдельный лист результатов.
+    Set dbSheet = CreateDBSheet(dbColumns)
+
+    nextRow = 2
+
+    For fileIndex = 1 To totalFiles
+
+        selectedFolder = filePaths(fileIndex)
+
+        Application.StatusBar = _
+            "Обработка " & fileIndex & " из " & totalFiles & _
+            ": " & Dir$(CStr(selectedFolder)) & _
+            "    (Ctrl+Break — остановить)"
+
+        ' Каждому файлу соответствует отдельная строка DB.
+        ProcessOneFile CStr(selectedFolder), _
+                       dbSheet, nextRow, _
+                       dbColumns, mapColumns
+
+        nextRow = nextRow + 1
+
+        ' Периодически сохраняем результаты.
+        If fileIndex Mod 25 = 0 Then
+            ThisWorkbook.Save
+        End If
+
+        ' Позволяем Excel обработать команды пользователя,
+        ' в том числе запрос на прерывание макроса.
+        DoEvents
+
+    Next fileIndex
+
+    ThisWorkbook.Save
+
+    GoTo CleanExit
+
+
+' ============================================================
+' КРИТИЧЕСКАЯ ОШИБКА ИЛИ ПРЕРЫВАНИЕ ПОЛЬЗОВАТЕЛЕМ
+' ============================================================
+
+FatalError:
+
+    If Err.Number = 18 Then
+
+        ' Ошибка 18 возникает при прерывании выполнения.
+        MsgBox "Обработка остановлена пользователем." & vbCrLf & _
+               "Уже полученные данные сохранены.", _
+               vbInformation, "Обработка файлов"
+
+    Else
+
+        MsgBox "Критическая ошибка: " & Err.Description, _
+               vbExclamation, "Обработка файлов"
+
+    End If
+
+    ' Сохраняем всё, что успело попасть в книгу.
+    On Error Resume Next
+    ThisWorkbook.Save
+    On Error GoTo 0
+
+
+' ============================================================
+' ВОССТАНОВЛЕНИЕ НАСТРОЕК EXCEL
+' ============================================================
+
+CleanExit:
+
+    Application.StatusBar = False
+
+    Application.ScreenUpdating = oldScreenUpdating
+    Application.EnableEvents = oldEnableEvents
+    Application.DisplayAlerts = oldDisplayAlerts
+    Application.EnableCancelKey = oldEnableCancelKey
+
+End Sub
+
+Private Sub CollectExcelFiles( _
+    ByVal folderObject As Object, _
+    ByVal fso As Object, _
+    ByRef filePaths As Collection)
+
+    Dim fileObject As Object
+    Dim subFolder As Object
+    Dim extension As String
+
+    ' Собираем Excel-файлы в текущей папке.
+    For Each fileObject In folderObject.Files
+
+        extension = LCase$(fso.GetExtensionName(fileObject.Name))
+
+        Select Case extension
+            Case "xls", "xlsx", "xlsm", "xlsb"
+
+                ' Пропускаем временные файлы Excel.
+                If Left$(fileObject.Name, 2) <> "~$" Then
+                    If StrComp(fileObject.Path, ThisWorkbook.FullName, _
+                               vbTextCompare) <> 0 Then
+                        filePaths.Add fileObject.Path
+                    End If
+                End If
+
+        End Select
+    Next fileObject
+
+    ' Рекурсивно обходим все вложенные папки.
+    For Each subFolder In folderObject.SubFolders
+        CollectExcelFiles subFolder, fso, filePaths
+    Next subFolder
+
+End Sub
+
+' ============================================================
+' СОЗДАНИЕ НОВОГО ЛИСТА DB
+' ============================================================
+
+Public Function CreateDBSheet( _
+    ByRef dbColumns As Object) As Worksheet
+
+    Dim ws As Worksheet
+
+    Dim baseName As String
+    Dim sheetName As String
+    Dim suffix As String
+    Dim counter As Long
+
+    Dim headers As Variant
+    Dim i As Long
+
+    baseName = "DB_" & Format$(Now, "yy-mm-dd_hh-mm-ss")
+    sheetName = baseName
+
+    counter = 1
+
+    ' Имя листа не должно превышать 31 символ.
+    Do While WorksheetExists(sheetName)
+
+        suffix = "_" & CStr(counter)
+        sheetName = Left$(baseName, 31 - Len(suffix)) & suffix
+
+        counter = counter + 1
+
+    Loop
+
+    Set ws = ThisWorkbook.Worksheets.Add( _
+        After:=ThisWorkbook.Worksheets( _
+            ThisWorkbook.Worksheets.Count))
+
+    ws.Name = sheetName
+
+    headers = Array( _
+        DB_COL_FILE_NAME, _
+        DB_COL_FOLDER_NAME, _
+        DB_COL_DATE_OF_FILE, _
+        DB_COL_EXAM_DATE, _
+        DB_COL_EXAM_TYPE, _
+        DB_COL_PATIENT_NAME, _
+        DB_COL_DATE_OF_BIRTH, _
+        DB_COL_GENDER, _
+        DB_COL_DIAGNOSIS, _
+        DB_COL_CONCLUSION)
+
+    ' Сразу создаём словарь номеров столбцов DB.
+    Set dbColumns = CreateObject("Scripting.Dictionary")
+    dbColumns.CompareMode = vbTextCompare
+
+    For i = LBound(headers) To UBound(headers)
+
+        ws.Cells(1, i + 1).value = headers(i)
+
+        dbColumns.Add CStr(headers(i)), i + 1
+
+    Next i
+
+    ws.Rows(1).Font.Bold = True
+    ws.Rows(1).AutoFilter
+
+    Set CreateDBSheet = ws
+
+End Function
+
+
+' ============================================================
+' ПРОВЕРКА СУЩЕСТВОВАНИЯ ЛИСТА
+' ============================================================
+
+Private Function WorksheetExists( _
+    ByVal sheetName As String) As Boolean
+
+    Dim ws As Worksheet
+
+    WorksheetExists = False
+
+    For Each ws In ThisWorkbook.Worksheets
+
+        If StrComp(ws.Name, sheetName, vbTextCompare) = 0 Then
+            WorksheetExists = True
+            Exit Function
+        End If
+
+    Next ws
+
+End Function
+
+
+' ============================================================
+' ПОИСК СТОЛБЦА ПО ЗАГОЛОВКУ
+' ============================================================
+
+Public Function FindHeaderColumn( _
+    ByVal ws As Worksheet, _
+    ByVal headerName As String) As Long
+
+    Dim lastColumn As Long
+    Dim columnIndex As Long
+    Dim currentHeader As String
+
+    FindHeaderColumn = 0
+
+    lastColumn = ws.Cells(1, ws.columns.Count).End(xlToLeft).Column
+
+    For columnIndex = 1 To lastColumn
+
+        If Not IsError(ws.Cells(1, columnIndex).value) Then
+
+            currentHeader = Trim$( _
+                CStr(ws.Cells(1, columnIndex).value))
+
+            If StrComp(currentHeader, _
+                       headerName, vbTextCompare) = 0 Then
+
+                FindHeaderColumn = columnIndex
+                Exit Function
+
+            End If
+
+        End If
+
+    Next columnIndex
+
+End Function
+
+
+' ============================================================
+' ПРОВЕРКА НАЛИЧИЯ ОБЯЗАТЕЛЬНОГО ЗАГОЛОВКА
+' ============================================================
+
+Private Function RequireHeaderColumn( _
+    ByVal ws As Worksheet, _
+    ByVal headerName As String) As Long
+
+    RequireHeaderColumn = FindHeaderColumn(ws, headerName)
+
+    If RequireHeaderColumn = 0 Then
+
+        Err.Raise vbObjectError + 1000, _
+                  "RequireHeaderColumn", _
+                  "На листе '" & ws.Name & _
+                  "' не найден заголовок '" & headerName & "'."
+
+    End If
+
+End Function
+
+
+' ============================================================
+' ЗАГРУЗКА НОМЕРОВ СТОЛБЦОВ MAP
+' Выполняется один раз за запуск макроса.
+' ============================================================
+
+Private Function LoadMapColumns() As Object
+
+    Dim ws As Worksheet
+    Dim columns As Object
+
+    Dim headers As Variant
+    Dim headerName As Variant
+
+    Set ws = ThisWorkbook.Worksheets(SHEET_MAP)
+
+    Set columns = CreateObject("Scripting.Dictionary")
+    columns.CompareMode = vbTextCompare
+
+    headers = Array( _
+        MAP_COL_EXAM_TYPE, _
+        MAP_COL_FIELD, _
+        MAP_COL_DB_FIELD, _
+        MAP_COL_SEARCH_RANGE, _
+        MAP_COL_SEARCH_METHOD, _
+        MAP_COL_ADDRESS1, _
+        MAP_COL_ADDRESS2, _
+        MAP_COL_ADDRESS3, _
+        MAP_COL_ADDRESS4, _
+        MAP_COL_ADDRESS5, _
+        MAP_COL_ADDRESS6, _
+        MAP_COL_ADDRESS7, _
+        MAP_COL_ADDRESS8, _
+        MAP_COL_ADDRESS9, _
+        MAP_COL_ADDRESS10)
+
+    For Each headerName In headers
+
+        columns.Add CStr(headerName), _
+                    RequireHeaderColumn(ws, CStr(headerName))
+
+    Next headerName
+
+    Set LoadMapColumns = columns
+
+End Function
+
+
+' ============================================================
+' ЗАПИСЬ ИМЕНИ ФАЙЛА И РОДИТЕЛЬСКОЙ ПАПКИ
+' ============================================================
+
+Private Sub WriteParentPath( _
+    ByVal filePath As String, _
+    ByVal dbSheet As Worksheet, _
+    ByVal outputRow As Long, _
+    ByVal dbColumns As Object)
+
+    Dim fso As Object
+    Dim parentFolder As String
+
+    Set fso = CreateObject("Scripting.FileSystemObject")
+
+    dbSheet.Cells(outputRow, _
+        dbColumns(DB_COL_FILE_NAME)).value = _
+        fso.GetFileName(filePath)
+
+    parentFolder = fso.GetParentFolderName(filePath)
+
+    dbSheet.Cells(outputRow, _
+        dbColumns(DB_COL_FOLDER_NAME)).value = _
+        fso.GetFileName(parentFolder)
+
+End Sub
+
+' ============================================================
+' ЗАПИСЬ ДАТЫ ПОСЛЕДНЕГО СОХРАНЕНИЯ ДОКУМЕНТА
+' ============================================================
+
+Private Sub WriteLastSaveTime( _
+    ByVal wb As Workbook, _
+    ByVal dbSheet As Worksheet, _
+    ByVal outputRow As Long, _
+    ByVal dbColumns As Object)
+
+    Dim lastSaveTime As Variant
+    Dim errorDescription As String
+
+    On Error GoTo MetadataError
+
+    ' Читаем свойство уже открытой книги.
+    lastSaveTime = wb.BuiltinDocumentProperties("Last Save Time").value
+
+    If IsDate(lastSaveTime) Then
+        dbSheet.Cells(outputRow, _
+            dbColumns(DB_COL_DATE_OF_FILE)).value = _
+            CDate(lastSaveTime)
+    End If
+
+    Exit Sub
+
+MetadataError:
+
+    errorDescription = Err.Description
+
+    Debug.Print "Ошибка получения Last Save Time: " & _
+                wb.FullName & " | " & errorDescription
+
+End Sub
+
+
+' ============================================================
+' ОПРЕДЕЛЕНИЕ ТИПА ИССЛЕДОВАНИЯ
+' ============================================================
+
+Public Function DetectExamType( _
+    ByVal ws As Worksheet) As String
+
+    DetectExamType = vbNullString
+
+    If FindTxt(ws, "ЭХОКАРДИОГРАФИЯ") Then
+
+        If FindTxt(ws, "Оценка локальной сократимости миокарда ЛЖ") Then
+            DetectExamType = "AdultEcho"
+        Else
+            DetectExamType = "PedEcho"
+        End If
+
+        Exit Function
+
+    End If
+
+    If FindTxt(ws, "ДУПЛЕКСНОЕ") Then
+
+        If FindTxt(ws, "СМА М1") Then
+            DetectExamType = "HeadNeckVessels"
+        Else
+            DetectExamType = "NeckVessels"
+        End If
+
+        Exit Function
+
+    End If
+
+End Function
+
+
+' ============================================================
+' ПОИСК ТЕКСТА НА ЛИСТЕ
+' ============================================================
+
+Public Function FindTxt( _
+    ByVal ws As Worksheet, _
+    ByVal needle As String) As Boolean
+
+    Dim found As Range
+
+    FindTxt = False
+
+    If Len(needle) = 0 Then Exit Function
+
+    Set found = ws.Cells.Find( _
+        What:=needle, _
+        After:=ws.Cells(ws.Rows.Count, ws.columns.Count), _
+        LookIn:=xlValues, _
+        LookAt:=xlPart, _
+        SearchOrder:=xlByRows, _
+        SearchDirection:=xlNext, _
+        MatchCase:=False, _
+        SearchFormat:=False)
+
+    If Not found Is Nothing Then
+        FindTxt = True
+    End If
+
+End Function
+
+
+' ============================================================
+' ЗАГРУЗКА ПОЛЕЙ ОДНОГО ТИПА ИССЛЕДОВАНИЯ
+' ============================================================
+
+Public Function LoadFieldMap( _
+    ByVal examType As String, _
+    ByVal mapColumns As Object) As Collection
+
+    Dim ws As Worksheet
+    Dim fields As Collection
+    Dim fieldInfo As CFieldInfo
+
+    Dim colExamType As Long
+    Dim colField As Long
+    Dim colDBField As Long
+    Dim colSearchRange As Long
+    Dim colSearchMethod As Long
+
+    Dim addressColumns(1 To 10) As Long
+
+    Dim lastRow As Long
+    Dim rowIndex As Long
+    Dim i As Long
+
+    Set ws = ThisWorkbook.Worksheets(SHEET_MAP)
+    Set fields = New Collection
+
+    ' Получаем номера столбцов из словаря, созданного при старте.
+    colExamType = mapColumns(MAP_COL_EXAM_TYPE)
+    colField = mapColumns(MAP_COL_FIELD)
+    colDBField = mapColumns(MAP_COL_DB_FIELD)
+    colSearchRange = mapColumns(MAP_COL_SEARCH_RANGE)
+    colSearchMethod = mapColumns(MAP_COL_SEARCH_METHOD)
+
+    For i = 1 To 10
+        addressColumns(i) = mapColumns("Address" & CStr(i))
+    Next i
+
+    lastRow = ws.Cells(ws.Rows.Count, colExamType).End(xlUp).Row
+
+    For rowIndex = 2 To lastRow
+
+        If Not IsError(ws.Cells(rowIndex, colExamType).value) Then
+
+            If StrComp( _
+                Trim$(CStr(ws.Cells(rowIndex, colExamType).value)), _
+                examType, vbTextCompare) = 0 Then
+
+                Set fieldInfo = New CFieldInfo
+
+                fieldInfo.examType = examType
+
+                fieldInfo.Field = Trim$( _
+                    CStr(ws.Cells(rowIndex, colField).value))
+
+                fieldInfo.DBField = Trim$( _
+                    CStr(ws.Cells(rowIndex, colDBField).value))
+
+                fieldInfo.searchRange = Trim$( _
+                    CStr(ws.Cells(rowIndex, colSearchRange).value))
+
+                fieldInfo.SearchMethod = Trim$( _
+                    CStr(ws.Cells(rowIndex, colSearchMethod).value))
+
+                fieldInfo.MapRow = rowIndex
+
+                If Len(fieldInfo.searchRange) = 0 Then
+                    fieldInfo.searchRange = "A:N"
+                End If
+                
+                For i = 1 To 10
+
+                    fieldInfo.Address(i) = Trim$( _
+                        CStr(ws.Cells(rowIndex, addressColumns(i)).value))
+
+                Next i
+
+                fields.Add fieldInfo
+
+            End If
+
+        End If
+
+    Next rowIndex
+
+    Set LoadFieldMap = fields
+
+End Function
+
+
+' ============================================================
+' СОХРАНЕНИЕ ОБНОВЛЁННЫХ АДРЕСОВ В MAP
+' ============================================================
+
+Public Sub SaveFieldMap( _
+    ByVal fields As Collection, _
+    ByVal mapColumns As Object)
+
+    Dim ws As Worksheet
+    Dim fieldInfo As CFieldInfo
+
+    Dim addressColumns(1 To 10) As Long
+    Dim i As Long
+
+    If fields Is Nothing Then Exit Sub
+    If fields.Count = 0 Then Exit Sub
+
+    Set ws = ThisWorkbook.Worksheets(SHEET_MAP)
+
+    For i = 1 To 10
+        addressColumns(i) = mapColumns("Address" & CStr(i))
+    Next i
+
+    For Each fieldInfo In fields
+
+        For i = 1 To 10
+
+            ws.Cells(fieldInfo.MapRow, addressColumns(i)).value = _
+                fieldInfo.Address(i)
+
+        Next i
+
+    Next fieldInfo
+
+End Sub
+
+
+' ============================================================
+' ЗАПИСЬ НАЙДЕННЫХ ЗНАЧЕНИЙ В DB
+' ============================================================
+
+Private Sub WriteFoundValues( _
+    ByVal foundValues As Object, _
+    ByVal dbSheet As Worksheet, _
+    ByVal outputRow As Long, _
+    ByVal dbColumns As Object)
+
+    Dim key As Variant
+    Dim columnNumber As Long
+
+    If foundValues Is Nothing Then Exit Sub
+
+    For Each key In foundValues.Keys
+
+        columnNumber = CLng(dbColumns(CStr(key)))
+
+        dbSheet.Cells(outputRow, columnNumber).value = _
+            foundValues(CStr(key))
+
+    Next key
+
+End Sub
+
+
+' ============================================================
+' ОБРАБОТКА ОДНОГО ФАЙЛА
+' ============================================================
+
+Private Sub ProcessOneFile( _
+    ByVal filePath As String, _
+    ByVal dbSheet As Worksheet, _
+    ByVal outputRow As Long, _
+    ByVal dbColumns As Object, _
+    ByVal mapColumns As Object)
+
+    Dim wb As Workbook
+    Dim ws As Worksheet
+
+    Dim examType As String
+
+    Dim fields As Collection
+    Dim fieldInfo As CFieldInfo
+
+    Dim foundValues As Object
+
+    Dim dbFieldName As String
+
+    Dim errorNumber As Long
+    Dim errorDescription As String
+
+    On Error GoTo FileError
+
+    ' Метаданные записываем до открытия книги.
+      ' Ошибка получения метаданных не должна мешать
+    ' извлечению данных из самого протокола.
+    On Error Resume Next
+    
+    ' Записываем имя файла и родительской папки.
+    WriteParentPath filePath, dbSheet, outputRow, dbColumns
+    
+    If Err.Number <> 0 Then
+    
+        Debug.Print "Ошибка метаданных: " & filePath
+        Debug.Print Err.Description
+    
+        Err.Clear
+    
+    End If
+    
+    On Error GoTo FileError
+
+    ' Открываем исходный файл только для чтения.
+    Set wb = Workbooks.Open( _
+        Filename:=filePath, _
+        UpdateLinks:=0, _
+        ReadOnly:=True, _
+        Password:="9", _
+        AddToMru:=False)
+        
+    ' Получаем дату последнего сохранения из уже открытой книги.
+    WriteLastSaveTime wb, dbSheet, outputRow, dbColumns
+
+    ' Используем только активный лист исходной книги.
+    Set ws = wb.ActiveSheet
+
+    ' Определяем тип исследования.
+    examType = DetectExamType(ws)
+
+    If Len(Trim$(examType)) = 0 Then
+        GoTo FileCleanup
+    End If
+
+    ' Сохраняем определённый тип исследования независимо
+    ' от того, удалось ли найти остальные поля.
+    dbSheet.Cells(outputRow, _
+        dbColumns(DB_COL_EXAM_TYPE)).value = examType
+
+    ' Загружаем только соответствующую часть MAP.
+    Set fields = LoadFieldMap(examType, mapColumns)
+
+    If fields.Count = 0 Then
+        Debug.Print "Нет полей MAP для типа: " & examType
+        GoTo FileCleanup
+    End If
+
+    Set foundValues = CreateObject("Scripting.Dictionary")
+    foundValues.CompareMode = vbTextCompare
+
+    ' Ищем все поля, предусмотренные MAP для данного типа.
+    For Each fieldInfo In fields
+
+        dbFieldName = Trim$(fieldInfo.DBField)
+
+        If Len(dbFieldName) = 0 Then
+
+            Err.Raise vbObjectError + 1001, _
+                      "ProcessOneFile", _
+                      "В MAP не задан DBField, строка " & fieldInfo.MapRow
+
+        End If
+
+        If Not dbColumns.Exists(dbFieldName) Then
+
+            Err.Raise vbObjectError + 1002, _
+                      "ProcessOneFile", _
+                      "В DB нет столбца '" & dbFieldName & "'."
+
+        End If
+
+        ' Если это поле ещё не найдено, пробуем извлечь его.
+        ' Несколько вариантов подписи могут соответствовать
+        ' одному DBField.
+        If Not foundValues.Exists(dbFieldName) Then
+
+            If FindField(ws, fieldInfo) Then
+
+                foundValues.Add dbFieldName, fieldInfo.FoundValue
+
+            End If
+
+        End If
+
+    Next fieldInfo
+
+    GoTo FileCleanup
+
+
+' ============================================================
+' ОШИБКА ПРИ ОБРАБОТКЕ КОНКРЕТНОГО ФАЙЛА
+' ============================================================
+
+FileError:
+
+    errorNumber = Err.Number
+    errorDescription = Err.Description
+
+    Debug.Print "Ошибка файла: " & filePath
+    Debug.Print "Номер ошибки: " & errorNumber
+    Debug.Print "Описание: " & errorDescription
+
+    Resume FileCleanup
+
+
+' ============================================================
+' ЗАВЕРШЕНИЕ ОБРАБОТКИ ФАЙЛА
+' ============================================================
+
+FileCleanup:
+
+    ' Сохраняем все найденные значения, даже если поиск
+    ' завершился ошибкой или был прерван пользователем.
+    On Error Resume Next
+
+    If Not foundValues Is Nothing Then
+
+        WriteFoundValues foundValues, _
+                         dbSheet, outputRow, dbColumns
+
+    End If
+
+    ' Сохраняем обновлённые адреса в MAP.
+    If Not fields Is Nothing Then
+
+        SaveFieldMap fields, mapColumns
+
+    End If
+
+    ' Закрываем исходную книгу без сохранения изменений.
+    If Not wb Is Nothing Then
+        wb.Close SaveChanges:=False
+    End If
+
+    On Error GoTo 0
+
+    ' Ошибка 18 должна выйти на уровень главной процедуры,
+    ' чтобы остановить весь пакет, а не только текущий файл.
+    If errorNumber = 18 Then
+        Err.Raise errorNumber, "ProcessOneFile", errorDescription
+    End If
+
+End Sub
+
