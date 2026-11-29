@@ -1,0 +1,45 @@
+Option Explicit
+
+Public examType As String
+Public Field As String
+Public DBField As String
+Public searchRange As String
+Public SearchMethod As String
+Public Partition As String
+Public PartitionLinesCount As String
+
+' Äî äåñÿòè ðàíåå íàéäåííûõ àäðåñîâ ïîäïèñè.
+' ïóáëè÷íûì ñòàòè÷åñêèé ìàññèâ äåëàòü íåëüçÿ ïî ïðàâèëàì VBA
+' ïîýòîìó äåëàåì ïðèâàòíîå ïîëå è ñîçäà¸ì äëÿ íåãî ãåòòåð è ñåòòåð LET SET
+Private mAddresses(1 To 10) As String
+
+Public MapRow As Long
+
+' Ðåçóëüòàòû ïîñëåäíåé ïîïûòêè ïîèñêà.
+Public foundAddress As String
+Public FoundValue As Variant
+Public SearchStatus As String
+
+Public Property Let Address(ByVal index As Long, ByVal value As String)
+    If index < 1 Or index > 10 Then
+        Err.Raise 9, "CFieldInfo", "Èíäåêñ àäðåñà âíå äèàïàçîíà 1–10"
+    End If
+
+    mAddresses(index) = value
+End Property
+
+Public Property Get Address(ByVal index As Long) As String
+    If index < 1 Or index > 10 Then
+        Err.Raise 9, "CFieldInfo", "Èíäåêñ àäðåñà âíå äèàïàçîíà 1–10"
+    End If
+
+    Address = mAddresses(index)
+End Property
+
+Public Sub ClearResult()
+
+    foundAddress = vbNullString
+    FoundValue = Empty
+    SearchStatus = vbNullString
+
+End Sub
